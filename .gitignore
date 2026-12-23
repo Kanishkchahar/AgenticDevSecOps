@@ -1,0 +1,8 @@
+reports/
+*.log
+.secrets
+__debug_bin*
+/tmp/
+*.db
+# NOTE: go.sum is intentionally NOT ignored — once this module has any
+# dependency, go.sum must be committed for reproducible, verified builds.

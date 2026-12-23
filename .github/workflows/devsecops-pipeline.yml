@@ -1,0 +1,455 @@
+name: DevSecOps Pipeline
+
+# 4-phase AI-supervised DevSecOps pipeline:
+#   1. Build & Scan  — secret scan, SAST, Dockerfile lint, image build, SBOM, vuln scan
+#   2. Test          — Go tests + HTTP security-header probe
+#   3. Release       — OPA policy gate + AI advisory risk summary + manual approval
+#   4. Deploy        — staging health check + manual production approval
+#
+# AI supervision: every phase's tool output is captured as JSON findings.
+# On failure, the "ai_fix_<phase>" job asks the configured AI provider
+# (Gemini -> Anthropic -> OpenAI) for a minimal fix, applies it on a
+# dedicated branch, and opens a PR. The AI NEVER pushes to main and NEVER
+# merges — a human always reviews and merges the fix PR, then the SAME
+# phase re-runs to confirm the fix actually cleared its gate.
+#
+# Gate thresholds live in exactly ONE place: policies/release.rego. Phase 1
+# and Phase 3 both evaluate that file (Phase 1 via allow_phase1, Phase 3 via
+# the full allow rule, which references allow_phase1's rules rather than
+# duplicating them) — see docs/03_policy_as_code.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_deploy:
+        description: "Run the deploy phase after release gate approval"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+env:
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/agentic-devsecops-sample-go-app
+  GO_APP_DIR: apps/sample-go-app
+
+jobs:
+  # =========================================================================
+  # PHASE 1: BUILD & SCAN
+  # =========================================================================
+  build_and_scan:
+    name: "Phase 1: Build & Scan"
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute image tag
+        id: meta
+        run: echo "image_tag=${{ env.IMAGE_NAME }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Secret scan (Gitleaks)
+        id: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITLEAKS_NOTIFY_USER_LIST: ""
+        # Gitleaks reads .gitleaksignore at the repo root automatically —
+        # see docs/FALSE_POSITIVES.md for how to suppress a confirmed
+        # false-positive secret finding.
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: ${{ env.GO_APP_DIR }}/go.mod
+
+      - name: Static analysis (go vet + staticcheck)
+        id: sast
+        continue-on-error: true
+        working-directory: ${{ env.GO_APP_DIR }}
+        run: |
+          go vet ./... 2>&1 | tee ../../sast-report.txt
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          staticcheck ./... 2>&1 | tee -a ../../sast-report.txt
+
+      - name: Dockerfile lint (Hadolint)
+        id: hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        continue-on-error: true
+        with:
+          dockerfile: ${{ env.GO_APP_DIR }}/Dockerfile
+          output-file: hadolint-report.json
+          format: json
+          no-fail: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (not pushed yet — scan first)
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ env.GO_APP_DIR }}
+          tags: ${{ steps.meta.outputs.image_tag }}
+          push: false
+          load: true
+
+      - name: Generate SBOM (Syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.image_tag }}
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+
+      - name: Vulnerability scan (Trivy)
+        id: trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        continue-on-error: true
+        with:
+          image-ref: ${{ steps.meta.outputs.image_tag }}
+          format: json
+          output: trivy-report.json
+          severity: "CRITICAL,HIGH,MEDIUM"
+          trivyignores: .trivyignore
+        # .trivyignore suppresses specific CVE IDs a human has reviewed and
+        # assessed as not applicable — see docs/FALSE_POSITIVES.md for the
+        # triage process before adding an entry.
+
+      - name: Aggregate phase-1 findings
+        if: always()
+        run: |
+          python3 .github/scripts/aggregate_findings.py \
+            --phase build_and_scan \
+            --gitleaks-outcome "${{ steps.gitleaks.outcome }}" \
+            --sast-report sast-report.txt \
+            --hadolint-report hadolint-report.json \
+            --trivy-report trivy-report.json \
+            --sbom-report sbom.cdx.json \
+            --out phase1-findings.json
+
+      - name: Upload phase-1 artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase1-build-scan-reports
+          path: |
+            phase1-findings.json
+            sast-report.txt
+            hadolint-report.json
+            trivy-report.json
+            sbom.cdx.json
+          retention-days: 30
+
+      - name: Prepare Phase 1 OPA input
+        run: |
+          python3 .github/scripts/gate_check.py --findings phase1-findings.json --phase build_and_scan --out opa-input-phase1.json
+
+      - name: Set up OPA
+        uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+
+      - name: Evaluate Phase 1 gate via OPA (single source of truth — policies/release.rego)
+        run: |
+          opa eval --format pretty -d policies/release.rego \
+            -i opa-input-phase1.json "data.policies.release.allow_phase1" | tee opa-phase1-result.txt
+          opa eval --format pretty -d policies/release.rego \
+            -i opa-input-phase1.json "data.policies.release.deny_reasons_phase1" | tee opa-phase1-deny-reasons.txt
+          if ! grep -q "^true$" opa-phase1-result.txt; then
+            echo "::error::Phase 1 gate FAILED (policies/release.rego, allow_phase1). See opa-phase1-deny-reasons.txt"
+            cat opa-phase1-deny-reasons.txt
+            exit 1
+          fi
+          echo "Phase 1 gate passed."
+
+  ai_fix_build_and_scan:
+    name: "AI Fix: Build & Scan"
+    needs: build_and_scan
+    if: failure() && needs.build_and_scan.result == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: phase1-build-scan-reports
+      - name: Run AI fix agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python3 ai/fix_agent.py --phase build_and_scan --findings phase1-findings.json --out fix_summary.json
+      - name: Commit AI fix to a new branch (never to main)
+        id: commit_fix
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/open_ai_fix_pr.sh build-and-scan fix_summary.json
+      - name: Post result as a PR-friendly comment
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/post_comment.py --file fix_summary.json --issue "${{ github.event.pull_request.number }}" --pr-url "${{ steps.commit_fix.outputs.pr_url }}"
+
+  # =========================================================================
+  # PHASE 2: TEST
+  # =========================================================================
+  test:
+    name: "Phase 2: Test"
+    needs: build_and_scan
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: ${{ env.GO_APP_DIR }}/go.mod
+
+      - name: Run Go tests
+        id: gotest
+        continue-on-error: true
+        working-directory: ${{ env.GO_APP_DIR }}
+        run: go test ./... -v -json | tee ../../go-test-report.json
+
+      - name: Start service for header probe
+        working-directory: ${{ env.GO_APP_DIR }}
+        run: |
+          go build -o /tmp/sample-go-app .
+          nohup /tmp/sample-go-app > /tmp/app.log 2>&1 &
+          echo "Waiting for the service to become ready..."
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8080/healthz > /dev/null 2>&1; then
+              echo "Service is up after ${i} attempt(s)."
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "::error::Service did not become ready in time. Log:"
+          cat /tmp/app.log
+          exit 1
+
+      - name: HTTP security-header probe
+        id: headers
+        continue-on-error: true
+        run: python3 .github/scripts/header_probe.py --url http://127.0.0.1:8080/ --out header-probe-report.json
+
+      - name: Aggregate phase-2 findings
+        if: always()
+        run: |
+          python3 .github/scripts/aggregate_findings.py \
+            --phase test \
+            --go-test-report go-test-report.json \
+            --header-probe-report header-probe-report.json \
+            --out phase2-findings.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase2-test-reports
+          path: |
+            phase2-findings.json
+            go-test-report.json
+            header-probe-report.json
+          retention-days: 30
+
+      - name: Fail phase if tests or header probe failed
+        run: python3 .github/scripts/gate_check.py --findings phase2-findings.json --phase test
+
+  ai_fix_test:
+    name: "AI Fix: Test"
+    needs: test
+    if: failure() && needs.test.result == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: phase2-test-reports
+      - env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python3 ai/fix_agent.py --phase test --findings phase2-findings.json --out fix_summary.json
+      - id: commit_fix
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/open_ai_fix_pr.sh test-phase fix_summary.json
+      - name: Post result as a PR-friendly comment
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/post_comment.py --file fix_summary.json --issue "${{ github.event.pull_request.number }}" --pr-url "${{ steps.commit_fix.outputs.pr_url }}"
+
+  # =========================================================================
+  # PHASE 3: RELEASE (OPA policy gate + AI advisory risk summary + manual gate)
+  # =========================================================================
+  release:
+    name: "Phase 3: Release"
+    needs: [build_and_scan, test]
+    if: success()
+    runs-on: ubuntu-latest
+    environment:
+      name: release-approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: phase1-build-scan-reports
+      - uses: actions/download-artifact@v4
+        with:
+          name: phase2-test-reports
+
+      - name: Set up OPA
+        uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+
+      - name: Build policy input report
+        run: |
+          python3 .github/scripts/build_policy_input.py \
+            --phase1 phase1-findings.json --phase2 phase2-findings.json \
+            --out policy-input.json
+
+      - name: Evaluate OPA release policy
+        id: opa
+        run: |
+          opa eval --format pretty -d policies/release.rego \
+            -i policy-input.json "data.policies.release.allow" | tee opa-result.txt
+          opa eval --format pretty -d policies/release.rego \
+            -i policy-input.json "data.policies.release.deny_reasons" | tee opa-deny-reasons.txt
+
+      - name: AI advisory risk summary (never approves/denies)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python3 ai/risk_agent.py --report policy-input.json --out risk-summary.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phase3-release-reports
+          path: |
+            policy-input.json
+            opa-result.txt
+            opa-deny-reasons.txt
+            risk-summary.md
+          retention-days: 30
+
+      - name: Post risk summary to PR / commit
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/post_comment.py --file risk-summary.md
+
+      - name: Enforce OPA gate
+        run: |
+          if ! grep -q "^true$" opa-result.txt; then
+            echo "::error::OPA release policy denied this build. See opa-deny-reasons.txt"
+            cat opa-deny-reasons.txt
+            exit 1
+          fi
+
+      - name: "Manual release gate"
+        run: echo "Release phase passed automated checks. The 'release-approval' GitHub Environment requires a manual reviewer approval before this job completes."
+
+  # =========================================================================
+  # PHASE 4: DEPLOY (staging health check + manual production gate)
+  # =========================================================================
+  deploy_staging:
+    name: "Phase 4: Deploy — Staging"
+    needs: release
+    if: success() && (github.event_name == 'push' || github.event.inputs.run_deploy == 'true')
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Push image to Docker Hub
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ env.GO_APP_DIR }}
+          tags: ${{ needs.build_and_scan.outputs.image_tag }}
+          push: true
+      - name: Sign image (Cosign) — keyless OIDC
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/sigstore/cosign/main/install.sh | sh -s -- -b /usr/local/bin
+          cosign sign --yes "${{ needs.build_and_scan.outputs.image_tag }}"
+        # Signing happens here, after the real registry push — Cosign can't
+        # sign an image that doesn't exist in a registry yet.
+      - name: Deploy to staging (placeholder — wire to your real target)
+        run: echo "Deploy ${{ needs.build_and_scan.outputs.image_tag }} to staging here."
+      - name: Staging health check
+        run: echo "Run your staging health check here (curl/healthz probe against the deployed staging endpoint)."
+
+  deploy_production:
+    name: "Phase 4: Deploy — Production (manual gate)"
+    needs: deploy_staging
+    if: success()
+    runs-on: ubuntu-latest
+    environment:
+      name: production-approval
+    steps:
+      - name: "Manual production gate"
+        run: echo "Production deploy requires manual approval via the 'production-approval' GitHub Environment. Wire your real deploy step here."
+
+  # =========================================================================
+  # ALWAYS-ON SUMMARY — a single readable dashboard for this run, so you
+  # never have to dig through 4 jobs' worth of logs to see what happened.
+  # =========================================================================
+  pipeline_summary:
+    name: "Pipeline Summary"
+    needs: [build_and_scan, test, release, deploy_staging, deploy_production]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write run summary
+        run: |
+          phase_line() {
+            local name="$1" result="$2"
+            case "$result" in
+              success) echo "| $name | ✅ Passed |" ;;
+              failure) echo "| $name | ❌ Failed |" ;;
+              skipped) echo "| $name | ⏭️ Skipped |" ;;
+              cancelled) echo "| $name | 🚫 Cancelled |" ;;
+              *) echo "| $name | ❔ $result |" ;;
+            esac
+          }
+          {
+            echo "## 🛡️ DevSecOps Pipeline Summary"
+            echo ""
+            echo "| Phase | Result |"
+            echo "|---|---|"
+            phase_line "1. Build & Scan" "${{ needs.build_and_scan.result }}"
+            phase_line "2. Test" "${{ needs.test.result }}"
+            phase_line "3. Release (OPA gate + approval)" "${{ needs.release.result }}"
+            phase_line "4. Deploy — Staging" "${{ needs.deploy_staging.result }}"
+            phase_line "4. Deploy — Production" "${{ needs.deploy_production.result }}"
+            echo ""
+            if [ "${{ needs.build_and_scan.result }}" = "failure" ] || [ "${{ needs.test.result }}" = "failure" ]; then
+              echo "⚠️ A phase failed — check the **ai_fix_*** job for that phase. If the AI proposed a fix, it opened a pull request for you to review (it never merges automatically)."
+            elif [ "${{ needs.release.result }}" = "success" ]; then
+              echo "✅ All automated gates passed. See the Phase 3 job for the AI advisory risk summary before approving any pending manual gate."
+            fi
+            echo ""
+            echo "_Download the \`phase1-build-scan-reports\`, \`phase2-test-reports\`, and \`phase3-release-reports\` artifacts above for full scan output, SBOM, and the AI risk summary._"
+          } >> "$GITHUB_STEP_SUMMARY"

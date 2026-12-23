@@ -1,0 +1,196 @@
+name: AI On-Demand Task
+
+# Lets a human tell the AI to perform a pipeline task on demand, two ways:
+#   1. Comment `/ai <task> [args]` on an Issue or PR
+#   2. Manually run this workflow from the Actions tab with inputs
+#
+# Examples of comment commands:
+#   /ai write_dockerfile apps/sample-go-app
+#   /ai build_image apps/sample-go-app my-tag:dev
+#   /ai custom add input validation to the health handler
+#
+# Safety rail: identical to the rest of the pipeline. The AI only ever
+# commits to a new branch named ai-task/<run_id> and opens a PR. It never
+# pushes to main and never merges — a human always reviews and merges.
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Task for the AI to perform"
+        type: choice
+        options: [write_dockerfile, build_image, custom]
+        default: write_dockerfile
+      target:
+        description: "Target path (e.g. apps/sample-go-app)"
+        type: string
+        default: apps/sample-go-app
+      image_tag:
+        description: "Image tag to use for build_image"
+        type: string
+        default: agentic-devsecops/sample-go-app:task
+      instruction:
+        description: "Free-form instruction for task=custom"
+        type: string
+        default: ""
+
+concurrency:
+  group: ai-on-demand-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  parse_comment_command:
+    name: Parse comment command
+    # SECURITY: only maintainers/owners can trigger the AI (association check).
+    # Without this, ANY commenter on a public repo could spend your AI API
+    # budget and open PRs from your Actions compute. association is one of:
+    # OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, NONE.
+    if: >
+      github.event_name == 'issue_comment' &&
+      startsWith(github.event.comment.body, '/ai ') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    outputs:
+      task: ${{ steps.parse.outputs.task }}
+      target: ${{ steps.parse.outputs.target }}
+      image_tag: ${{ steps.parse.outputs.image_tag }}
+      instruction: ${{ steps.parse.outputs.instruction }}
+      proceed: ${{ steps.parse.outputs.proceed }}
+    steps:
+      - name: React to acknowledge
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method POST \
+            "repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="eyes" || true
+
+      - name: Post "working on it" progress comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue comment "${{ github.event.issue.number }}" --repo "${{ github.repository }}" \
+            --body "🤖 On it — running your AI task now. I'll comment again with the result and a link to review. [Follow along here](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})." || true
+
+      - name: Parse "/ai <task> [args...]"
+        id: parse
+        env:
+          # SECURITY: pass the untrusted comment body through an environment
+          # variable, never interpolate it directly into a script body — a
+          # direct ${{ }} substitution here is a script-injection vulnerability
+          # (the comment text is attacker-controlled and would be spliced into
+          # this Python source verbatim).
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          python3 - <<'PY'
+          import os, shlex
+
+          body = os.environ.get("COMMENT_BODY", "").strip()
+          parts = shlex.split(body[len("/ai "):]) if body.startswith("/ai ") else []
+          valid_tasks = {"write_dockerfile", "build_image", "custom"}
+
+          task = parts[0] if parts else ""
+          rest = parts[1:]
+
+          out = {
+              "task": task,
+              "target": "apps/sample-go-app",
+              "image_tag": "agentic-devsecops/sample-go-app:task",
+              "instruction": "",
+              "proceed": "false",
+          }
+
+          def safe_path(p):
+              # SECURITY: reject absolute paths and ".." segments so a comment
+              # command can never point the AI agent outside the repo checkout
+              # (e.g. "/ai write_dockerfile ../../etc").
+              if not p or p.startswith("/") or ".." in p.split("/"):
+                  return None
+              return p
+
+          if task in valid_tasks:
+              candidate_target = safe_path(rest[0]) if rest else None
+              if rest and candidate_target is None and task in ("write_dockerfile", "build_image"):
+                  out["proceed"] = "false"
+                  out["task"] = ""  # reject the whole command on an unsafe path
+              else:
+                  out["proceed"] = "true"
+                  if task == "write_dockerfile" and candidate_target:
+                      out["target"] = candidate_target
+                  elif task == "build_image":
+                      if candidate_target:
+                          out["target"] = candidate_target
+                      if len(rest) > 1:
+                          out["image_tag"] = rest[1]
+                  elif task == "custom":
+                      out["instruction"] = " ".join(rest)
+
+          gh_output = os.environ["GITHUB_OUTPUT"]
+          with open(gh_output, "a") as f:
+              for k, v in out.items():
+                  f.write(f"{k}={v}\n")
+          PY
+
+  run_ai_task:
+    name: Run AI task
+    needs: [parse_comment_command]
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.parse_comment_command.outputs.proceed == 'true')
+    runs-on: ubuntu-latest
+    env:
+      TASK: ${{ github.event_name == 'workflow_dispatch' && inputs.task || needs.parse_comment_command.outputs.task }}
+      TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || needs.parse_comment_command.outputs.target }}
+      IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.image_tag || needs.parse_comment_command.outputs.image_tag }}
+      INSTRUCTION: ${{ github.event_name == 'workflow_dispatch' && inputs.instruction || needs.parse_comment_command.outputs.instruction }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Set up Docker Buildx
+        if: env.TASK == 'build_image'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create working branch
+        run: |
+          BRANCH="ai-task/${{ github.run_id }}"
+          git checkout -b "$BRANCH"
+          echo "AI_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+
+      - name: Execute AI task
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python3 ai/task_agent.py \
+            --task "$TASK" \
+            --target "$TARGET" \
+            --image_tag "$IMAGE_TAG" \
+            --instruction "$INSTRUCTION" \
+            --out task_result.json
+          cat task_result.json
+
+      - name: Commit result to working branch (never to main)
+        id: commit_fix
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/open_ai_fix_pr.sh "ai-task-${{ github.run_id }}" task_result.json "$AI_BRANCH"
+
+      - name: Comment back on the triggering issue/PR
+        if: github.event_name == 'issue_comment'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/post_comment.py --file task_result.json --issue "${{ github.event.issue.number }}" --pr-url "${{ steps.commit_fix.outputs.pr_url }}"
