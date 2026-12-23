@@ -1,0 +1,12 @@
+# gitleaks:allow — lines matching these fingerprints are known false
+# positives, not real secrets. Add an entry only after a human has reviewed
+# the actual string and confirmed it is NOT a live credential.
+#
+# Format: one fingerprint per line, as reported by Gitleaks in its finding
+# (the "Fingerprint" field in its JSON/report output — commit SHA : file
+# path : rule ID : start line). Get it by running gitleaks locally:
+#   gitleaks detect --source . --report-format json --report-path /tmp/out.json
+# then copy the "Fingerprint" value for the finding you're suppressing.
+#
+# Example (replace with a real fingerprint before using):
+# a1b2c3d4e5f6...:apps/sample-go-app/testdata/fixture.go:generic-api-key:12

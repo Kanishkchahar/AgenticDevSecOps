@@ -1,0 +1,18 @@
+# .trivyignore — suppresses specific CVE IDs from failing the Trivy scan.
+# Add an entry only after a human has assessed the CVE and confirmed it does
+# NOT apply to how this app actually uses the affected package (e.g. the
+# vulnerable code path is never called, or it requires an attack vector this
+# service doesn't expose).
+#
+# Format: one CVE ID per line. A comment line (#) explaining WHY is required
+# for every entry — an unexplained suppression is worse than no suppression,
+# because nobody can tell later whether it's still valid.
+#
+# Example (replace with a real CVE before using):
+# CVE-2024-00000
+# # Assessed 2026-01-15 by @kanishk: vulnerable function in golang.org/x/net
+# # is never called by this service (we don't use its HTTP/2 push path).
+# # Re-review when golang.org/x/net is next upgraded.
+#
+# Trivy's trivyignores input reads this automatically once wired into the
+# scan step (see .github/workflows/devsecops-pipeline.yml).
