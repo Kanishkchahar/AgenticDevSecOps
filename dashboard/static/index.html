@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AgenticDevSecOps — Control Dashboard</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon">🛡️</span>
+        <div>
+          <h1>AgenticDevSecOps</h1>
+          <p id="repo-label">Connecting…</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="conn-status" class="pill pill-muted">● connecting</span>
+        <span id="last-updated" class="pill pill-muted">—</span>
+        <button id="refresh-btn" class="btn-ghost" title="Refresh now">↻ Refresh</button>
+      </div>
+    </header>
+
+    <!-- At-a-glance phase health strip -->
+    <div class="stat-strip" id="stat-strip">
+      <div class="stat-card" data-phase="build_and_scan">
+        <span class="stat-label">1. Build & Scan</span>
+        <span class="stat-value" id="stat-build">—</span>
+      </div>
+      <div class="stat-card" data-phase="test">
+        <span class="stat-label">2. Test</span>
+        <span class="stat-value" id="stat-test">—</span>
+      </div>
+      <div class="stat-card" data-phase="release">
+        <span class="stat-label">3. Release</span>
+        <span class="stat-value" id="stat-release">—</span>
+      </div>
+      <div class="stat-card" data-phase="deploy">
+        <span class="stat-label">4. Deploy</span>
+        <span class="stat-value" id="stat-deploy">—</span>
+      </div>
+      <div class="stat-card stat-card-accent">
+        <span class="stat-label">AI PRs waiting</span>
+        <span class="stat-value" id="stat-ai-prs">0</span>
+      </div>
+    </div>
+
+    <main class="layout">
+      <!-- LEFT: pipeline status -->
+      <section class="panel runs-panel">
+        <div class="panel-header">
+          <h2>Recent Pipeline Runs</h2>
+          <span class="panel-sub">Last 5 runs · polling every 8s</span>
+        </div>
+        <div id="runs-list" class="runs-list">
+          <div class="skeleton"></div>
+          <div class="skeleton"></div>
+        </div>
+
+        <div class="panel-header section-gap">
+          <h2>AI Pull Requests Awaiting Review</h2>
+          <span class="panel-sub">Opened on <code>ai-fix/*</code> or <code>ai-task/*</code> branches</span>
+        </div>
+        <div id="ai-prs-list" class="ai-prs-list">
+          <div class="skeleton"></div>
+        </div>
+
+        <div class="panel-header section-gap">
+          <h2>Recent AI Activity</h2>
+          <span class="panel-sub">Risk summaries, fix results, task results</span>
+        </div>
+        <div id="comments-list" class="comments-list">
+          <div class="skeleton"></div>
+        </div>
+      </section>
+
+      <!-- RIGHT: quick actions + chat -->
+      <section class="panel side-panel">
+        <h2>Quick Actions</h2>
+        <div class="quick-actions">
+          <button class="qa-btn" data-task="write_dockerfile">
+            <span class="qa-icon">📄</span>
+            <span class="qa-text">
+              <strong>Write Dockerfile</strong>
+              <small>Generates a secure, multi-stage Dockerfile</small>
+            </span>
+          </button>
+          <button class="qa-btn" data-task="build_image">
+            <span class="qa-icon">🐳</span>
+            <span class="qa-text">
+              <strong>Build Image</strong>
+              <small>Runs a Docker build against the current Dockerfile</small>
+            </span>
+          </button>
+          <button class="qa-btn" data-task="custom" data-prompt="true">
+            <span class="qa-icon">✨</span>
+            <span class="qa-text">
+              <strong>Custom Task</strong>
+              <small>Describe anything else you want the AI to try</small>
+            </span>
+          </button>
+        </div>
+
+        <div class="panel-header section-gap">
+          <h2>Talk to the AI</h2>
+          <button id="clear-chat-btn" class="btn-ghost btn-tiny" title="Clear chat">Clear</button>
+        </div>
+        <div id="chat-log" class="chat-log">
+          <div class="chat-msg chat-bot">
+            👋 Hi! Ask me about the pipeline ("is release green?", "what did the AI fix last time?")
+            or tell me to do something ("write a Dockerfile for apps/sample-go-app", "build the image").
+            Everything I do shows up as a real GitHub Actions run and opens a PR for you to review —
+            I never merge anything myself.
+          </div>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <input id="chat-input" type="text" placeholder="Ask or tell the AI something…" autocomplete="off" />
+          <button type="submit">Send</button>
+        </form>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>AgenticDevSecOps Dashboard</span>
+      <span class="dot">·</span>
+      <span>AI never pushes to <code>main</code> or merges — every change is a PR you review</span>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
